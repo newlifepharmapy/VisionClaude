@@ -1,0 +1,102 @@
+# Compila o app do iPhone em um Mac do GitHub e entrega um .ipa SEM assinatura.
+# Voce assina e instala depois pelo Windows (Sideloadly), com o seu Apple ID.
+# Como rodar: aba Actions > "Build unsigned IPA" > Run workflow.
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      team_id:
+        description: "Apple Team ID (10 caracteres). Deixe vazio na primeira vez."
+        required: false
+        default: ""
+      bundle_id:
+        description: "Bundle ID (unico, ex.: com.seunome.visionclaude)"
+        required: true
+        default: "com.example.visionclaude"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Selecionar Xcode 26.4 ou mais novo
+        run: |
+          set -euo pipefail
+          XCODE="$(ls -d /Applications/Xcode_26.[0-9]*.app 2>/dev/null | grep -vi beta | sort -V | tail -1 || true)"
+          if [ -z "$XCODE" ]; then
+            echo "Nenhum Xcode 26.x encontrado nesta imagem:"; ls /Applications | grep -i xcode || true
+            exit 1
+          fi
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+          VER="$(xcodebuild -version | head -1 | awk '{print $2}')"
+          MAJOR="${VER%%.*}"; MINOR="$(echo "$VER" | cut -d. -f2)"; MINOR="${MINOR:-0}"
+          if [ "$MAJOR" -lt 26 ] || { [ "$MAJOR" -eq 26 ] && [ "$MINOR" -lt 4 ]; }; then
+            echo "Xcode $VER e antigo demais: o SDK da Meta exige 26.4 ou mais novo."; exit 1
+          fi
+
+      - name: Instalar XcodeGen
+        run: command -v xcodegen >/dev/null || brew install xcodegen
+
+      - name: Gravar Local.xcconfig
+        env:
+          TEAM_ID: ${{ inputs.team_id }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+        run: |
+          set -euo pipefail
+          TEAM_ID="$(printf '%s' "$TEAM_ID" | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]')"
+          if [ -n "$TEAM_ID" ] && ! printf '%s' "$TEAM_ID" | grep -Eq '^[A-Z0-9]{10}$'; then
+            echo "team_id invalido: precisa ter 10 letras/numeros."; exit 1
+          fi
+          if ! printf '%s' "$BUNDLE_ID" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9.-]{2,120}$'; then
+            echo "bundle_id invalido: use so letras, numeros, ponto e hifen."; exit 1
+          fi
+          {
+            echo "DEVELOPMENT_TEAM = $TEAM_ID"
+            echo "PRODUCT_BUNDLE_IDENTIFIER = $BUNDLE_ID"
+          } > ClaudeVision/ios/Config/Local.xcconfig
+          cat ClaudeVision/ios/Config/Local.xcconfig
+
+      - name: Gerar o projeto Xcode
+        working-directory: ClaudeVision/ios
+        run: xcodegen generate
+
+      - name: Compilar (sem assinatura)
+        working-directory: ClaudeVision/ios
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ClaudeVision.xcodeproj \
+            -scheme ClaudeVision \
+            -configuration Debug \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            -skipPackagePluginValidation -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            ENABLE_DEBUG_DYLIB=NO \
+            build
+
+      - name: Empacotar o .ipa
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/dd/Build/Products/Debug-iphoneos/ClaudeVision.app"
+          test -d "$APP"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry VisionClaude-unsigned.ipa Payload)
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :MWDAT:TeamID" "$APP/Info.plist" || true
+          ls -lh "$RUNNER_TEMP/ipa/VisionClaude-unsigned.ipa"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VisionClaude-unsigned-ipa
+          path: ${{ runner.temp }}/ipa/VisionClaude-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
